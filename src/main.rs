@@ -23,6 +23,11 @@ use clap::{
 };
 use config::Config;
 use evdev::Device;
+use nix::sys::inotify::{
+    AddWatchFlags,
+    InitFlags,
+    Inotify,
+};
 use rusb::{
     Context,
     HotplugBuilder,
@@ -344,9 +349,45 @@ fn run_hotplug_monitor(
     }
 }
 
+/// Watch /dev/input/ for new event devices (covers Bluetooth and other
+/// non-USB keyboards that rusb cannot observe).
+fn run_inotify_monitor(signal_tx: std::sync::mpsc::Sender<()>) -> Result<()> {
+    let inotify = Inotify::init(InitFlags::IN_CLOEXEC)?;
+    inotify.add_watch("/dev/input", AddWatchFlags::IN_CREATE)?;
+
+    info!("inotify monitor started on /dev/input/");
+
+    loop {
+        // read_events() blocks until at least one event is available
+        let events = match inotify.read_events() {
+            Ok(evs) => evs,
+            Err(e) => {
+                error!("inotify read error: {}", e);
+                return Err(e.into());
+            }
+        };
+
+        for event in events {
+            // Only care about new event* nodes
+            let is_event_device = event
+                .name
+                .map(|n| n.to_string_lossy().starts_with("event"))
+                .unwrap_or(false);
+
+            if is_event_device {
+                if signal_tx.send(()).is_err() {
+                    // Receiver dropped, daemon is shutting down
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
 async fn manage_keyboard_monitors(
     state: &mut DaemonState,
     event_tx: mpsc::UnboundedSender<(String, u32)>,
+    hotplug_tx: mpsc::UnboundedSender<()>,
 ) -> Result<()> {
     info!("Re-enumerating keyboards...");
 
@@ -354,6 +395,22 @@ async fn manage_keyboard_monitors(
         error!("Failed to enumerate keyboards: {}", e);
         e
     })?;
+
+    // Remove tasks that finished on their own (e.g. Bluetooth disconnect).
+    // Clearing them from monitored_keyboards allows re-registration below
+    // when the device comes back.
+    let dead: Vec<String> = state
+        .monitored_keyboards
+        .iter()
+        .filter(|(_, m)| m.task_handle.is_finished())
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    for device_id in dead {
+        if let Some(monitor) = state.monitored_keyboards.remove(&device_id) {
+            info!("Cleared finished monitor: {} ({})", monitor.name, device_id);
+        }
+    }
 
     let mut current_device_ids: HashSet<String> = HashSet::new();
 
@@ -372,13 +429,14 @@ async fn manage_keyboard_monitors(
             let device = Device::open(&kb.device_path)?;
             let stream = device.into_event_stream()?;
             let tx = event_tx.clone();
+            let htx = hotplug_tx.clone();
             let device_id_clone = device_id.clone();
             let name_clone = name.clone();
 
             let handle = tokio::spawn(async move {
                 info!("Started monitoring: {} → layout {}", name_clone, layout_idx);
 
-                monitor_keyboard(device_id_clone.clone(), layout_idx, stream, tx).await;
+                monitor_keyboard(device_id_clone.clone(), layout_idx, stream, tx, htx).await;
 
                 info!("Stopped monitoring: {} ({})", name_clone, device_id_clone);
             });
@@ -491,9 +549,10 @@ async fn cmd_daemon(dry_run: bool) -> Result<()> {
 
         // Bridge task: forwards sync channel to async channel
         // This runs as a dedicated task, not inside the select! loop
+        let usb_hotplug_tx = hotplug_async_tx.clone();
         tokio::task::spawn_blocking(move || {
             while let Ok(()) = hotplug_sync_rx.recv() {
-                if hotplug_async_tx.send(()).is_err() {
+                if usb_hotplug_tx.send(()).is_err() {
                     // Receiver dropped, daemon is shutting down
                     break;
                 }
@@ -501,6 +560,27 @@ async fn cmd_daemon(dry_run: bool) -> Result<()> {
         });
     } else {
         warn!("USB hotplug not supported on this system");
+    }
+
+    // Start inotify monitor on /dev/input/ to detect Bluetooth and other
+    // non-USB keyboard reconnects that rusb cannot observe.
+    {
+        let (inotify_sync_tx, inotify_sync_rx) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            if let Err(e) = run_inotify_monitor(inotify_sync_tx) {
+                error!("inotify monitor failed: {}", e);
+            }
+        });
+
+        let inotify_hotplug_tx = hotplug_async_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            while let Ok(()) = inotify_sync_rx.recv() {
+                if inotify_hotplug_tx.send(()).is_err() {
+                    break;
+                }
+            }
+        });
     }
 
     // Initialize daemon state
@@ -511,7 +591,7 @@ async fn cmd_daemon(dry_run: bool) -> Result<()> {
 
     // Initial device enumeration
     info!("Performing initial keyboard enumeration");
-    manage_keyboard_monitors(&mut state, event_tx.clone()).await?;
+    manage_keyboard_monitors(&mut state, event_tx.clone(), hotplug_async_tx.clone()).await?;
 
     if state.monitored_keyboards.is_empty() {
         anyhow::bail!("No configured keyboards found");
@@ -550,14 +630,14 @@ async fn cmd_daemon(dry_run: bool) -> Result<()> {
                 }
             }
 
-            // USB device change detected (from async bridge)
+            // USB device change detected (from async bridge), or monitor task died
             Some(()) = hotplug_async_rx.recv() => {
-                info!("USB device change detected, waiting for device initialization...");
+                info!("Device change detected, waiting for device initialization...");
                 // Give kernel/udev time to fully initialize the input device
                 // Without this delay, the evdev EventStream may not receive events
                 // from a newly plugged device
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                if let Err(e) = manage_keyboard_monitors(&mut state, event_tx.clone()).await {
+                if let Err(e) = manage_keyboard_monitors(&mut state, event_tx.clone(), hotplug_async_tx.clone()).await {
                     error!("Failed to re-enumerate devices: {}", e);
                     if let Err(dump_err) = write_error_dump(&e) {
                         error!("Failed to write error dump: {}", dump_err);
@@ -582,6 +662,7 @@ async fn monitor_keyboard(
     target_layout: u32,
     mut stream: evdev::EventStream,
     tx: mpsc::UnboundedSender<(String, u32)>,
+    hotplug_tx: mpsc::UnboundedSender<()>,
 ) {
     loop {
         match stream.next_event().await {
@@ -598,6 +679,10 @@ async fn monitor_keyboard(
             }
         }
     }
+
+    // Signal the main loop to re-enumerate devices. This covers Bluetooth
+    // disconnects that rusb does not observe.
+    let _ = hotplug_tx.send(());
 }
 
 async fn cmd_test() -> Result<()> {
