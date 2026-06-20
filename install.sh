@@ -6,8 +6,8 @@ echo "Installing kunai..."
 # Build release binary
 cargo build --release
 
-# Install binary
-sudo cp target/release/kunai /usr/local/bin/
+# Install binary (use install to atomically replace even if the binary is running)
+sudo install -m 755 target/release/kunai /usr/local/bin/
 echo "✓ Binary installed to /usr/local/bin/kunai"
 
 # Install udev rule for keyboard access
