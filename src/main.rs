@@ -23,6 +23,13 @@ use clap::{
 };
 use config::Config;
 use evdev::Device;
+use nix::{
+    errno::Errno,
+    fcntl::{
+        Flock,
+        FlockArg,
+    },
+};
 use rusb::{
     Context,
     HotplugBuilder,
@@ -136,35 +143,49 @@ fn main() -> Result<()> {
 
                     write_to_devnull()?;
                     // Reinitialize tracing to a log file (stderr is gone)
-                    init_file_tracing()?;
+                    init_file_tracing(false)?;
 
                     info!("Daemon forked to background (PID {})", std::process::id());
 
                     let runtime = tokio::runtime::Runtime::new()?;
-                    runtime.block_on(cmd_daemon(dry_run))
+                    let result = runtime.block_on(cmd_daemon(dry_run));
+                    // Don't wait on the blocking hotplug bridge task (it never ends)
+                    runtime.shutdown_background();
+                    result
                 }
                 Err(e) => {
                     anyhow::bail!("Failed to fork: {}", e);
                 }
             }
         }
+        Commands::Daemon { dry_run, .. } => {
+            // Foreground daemon (e.g. niri spawn-at-startup). stderr is often
+            // discarded by the launcher, so also log to daemon.log; otherwise
+            // startup failures leave no trace anywhere.
+            if let Err(e) = init_file_tracing(true) {
+                init_stderr_tracing();
+                warn!("Could not open daemon.log, logging to stderr only: {}", e);
+            }
+
+            let runtime = tokio::runtime::Runtime::new()?;
+            let result = runtime.block_on(cmd_daemon(dry_run));
+            // The USB hotplug bridge runs in spawn_blocking and never returns;
+            // a plain runtime drop would wait on it forever, leaving a hung
+            // process behind after an error.
+            runtime.shutdown_background();
+            if let Err(e) = &result {
+                error!("Daemon exited with error: {:#}", e);
+            }
+            result
+        }
         _ => {
             // All other commands: foreground with stderr tracing
-            tracing_subscriber::fmt()
-                .with_env_filter(
-                    tracing_subscriber::EnvFilter::from_default_env()
-                        .add_directive(Level::INFO.into()),
-                )
-                .init();
+            init_stderr_tracing();
 
             match cli.command {
                 Commands::List => ui::list::run(),
                 Commands::Setup { dry_run } => ui::wizard::run(dry_run),
-                Commands::Daemon { dry_run, .. } => {
-                    // Foreground daemon (e.g. niri spawn-at-startup)
-                    let runtime = tokio::runtime::Runtime::new()?;
-                    runtime.block_on(cmd_daemon(dry_run))
-                }
+                Commands::Daemon { .. } => unreachable!("handled above"),
                 Commands::Test => {
                     let runtime = tokio::runtime::Runtime::new()?;
                     runtime.block_on(cmd_test())
@@ -175,29 +196,40 @@ fn main() -> Result<()> {
     }
 }
 
-/// Initialize tracing to write to a log file (used after daemonizing when
-/// stderr is redirected to /dev/null).
-fn init_file_tracing() -> Result<()> {
-    let log_path = dirs::config_dir()
+fn init_stderr_tracing() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::from_default_env().add_directive(Level::INFO.into()),
+        )
+        .init();
+}
+
+/// Initialize tracing to write to daemon.log, optionally mirrored to stderr.
+/// Used by the forked daemon (stderr is /dev/null, so `also_stderr = false`)
+/// and by the foreground daemon (`also_stderr = true`).
+fn init_file_tracing(also_stderr: bool) -> Result<()> {
+    use tracing_subscriber::prelude::*;
+
+    let log_dir = dirs::config_dir()
         .ok_or_else(|| anyhow::anyhow!("Could not find config directory"))?
-        .join("kunai")
-        .join("daemon.log");
+        .join("kunai");
+    std::fs::create_dir_all(&log_dir)?;
 
     let log_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&log_path)?;
+        .open(log_dir.join("daemon.log"))?;
 
-    // Re-initialize tracing with the file writer.
-    // The previous subscriber (from the parent process) was inherited across
-    // fork but its stderr is now /dev/null. We replace it with a file-based one.
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env().add_directive(Level::INFO.into()),
-        )
+    let file_layer = tracing_subscriber::fmt::layer()
         .with_writer(std::sync::Mutex::new(log_file))
-        .with_ansi(false)
-        .finish();
+        .with_ansi(false);
+    let stderr_layer =
+        also_stderr.then(|| tracing_subscriber::fmt::layer().with_writer(std::io::stderr));
+
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::from_default_env().add_directive(Level::INFO.into()))
+        .with(file_layer)
+        .with(stderr_layer);
 
     subscriber::set_global_default(subscriber)
         .map_err(|e| anyhow::anyhow!("Failed to set tracing subscriber: {}", e))?;
@@ -241,11 +273,49 @@ fn pid_file_path() -> Result<PathBuf> {
         .join("daemon.pid"))
 }
 
-fn write_pid_file() -> Result<()> {
+/// Take an exclusive `flock` on the PID file and write our PID into it.
+///
+/// The returned guard must be kept alive for the daemon's whole lifetime. The
+/// kernel releases the lock when the process exits for any reason (including
+/// SIGKILL or a session teardown), so a PID file left behind by a dead daemon
+/// can never block a new one — even if its PID has since been reused by an
+/// unrelated process.
+fn acquire_pid_lock() -> Result<Flock<std::fs::File>> {
+    use std::io::Write;
+
     let path = pid_file_path()?;
-    std::fs::write(&path, std::process::id().to_string())?;
-    debug!("Wrote PID file: {}", path.display());
-    Ok(())
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false) // don't clobber the running daemon's PID if locking fails
+        .open(&path)?;
+
+    let mut lock = match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+        Ok(lock) => lock,
+        Err((_, Errno::EWOULDBLOCK)) => {
+            let pid = read_pid_file()
+                .ok()
+                .flatten()
+                .map_or_else(|| "unknown".to_string(), |p| p.to_string());
+            anyhow::bail!(
+                "Daemon already running (PID {}). Use --restart to replace it.",
+                pid
+            );
+        }
+        Err((_, e)) => anyhow::bail!("Failed to lock PID file {}: {}", path.display(), e),
+    };
+
+    lock.set_len(0)?;
+    write!(&mut *lock, "{}", std::process::id())?;
+    lock.flush()?;
+    debug!("Locked PID file: {}", path.display());
+
+    Ok(lock)
 }
 
 fn read_pid_file() -> Result<Option<nix::unistd::Pid>> {
@@ -272,9 +342,22 @@ fn remove_pid_file() {
     }
 }
 
+/// Whether `pid` is a live kunai process (other than ourselves).
+///
+/// Checking only that the PID exists is not enough: after a reboot a stale PID
+/// file often points at an unrelated process that happened to get the same
+/// PID, and we must neither treat it as the daemon nor send it signals.
 fn is_process_alive(pid: nix::unistd::Pid) -> bool {
+    if pid.as_raw() <= 0 || pid == nix::unistd::getpid() {
+        return false;
+    }
     // Signal 0 doesn't send a signal but checks if the process exists
-    nix::sys::signal::kill(pid, None).is_ok()
+    if nix::sys::signal::kill(pid, None).is_err() {
+        return false;
+    }
+    std::fs::read_to_string(format!("/proc/{}/comm", pid))
+        .map(|comm| comm.trim() == env!("CARGO_PKG_NAME"))
+        .unwrap_or(false)
 }
 
 /// Kill a running daemon, waiting for it to exit. Returns Ok(true) if a daemon
@@ -419,28 +502,20 @@ async fn manage_keyboard_monitors(
 }
 
 async fn cmd_daemon(dry_run: bool) -> Result<()> {
-    // Check for an already-running instance
-    if let Ok(Some(pid)) = read_pid_file() {
-        if is_process_alive(pid) {
-            anyhow::bail!(
-                "Daemon already running (PID {}). Use --restart to replace it.",
-                pid
-            );
-        } else {
-            info!(
-                "Stale PID file found (process {} not running), cleaning up",
-                pid
-            );
-            remove_pid_file();
-        }
-    }
+    // Single-instance guard: held until cmd_daemon returns (or the process dies).
+    let _pid_lock = acquire_pid_lock()?;
 
-    // Write our PID file
-    write_pid_file()?;
-
-    // Set up SIGTERM handler for graceful shutdown
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|e| anyhow::anyhow!("Failed to register SIGTERM handler: {}", e))?;
+    // Set up signal handlers for graceful shutdown
+    use tokio::signal::unix::{
+        SignalKind,
+        signal,
+    };
+    let register = |kind: SignalKind, name: &str| {
+        signal(kind).map_err(|e| anyhow::anyhow!("Failed to register {} handler: {}", name, e))
+    };
+    let mut sigterm = register(SignalKind::terminate(), "SIGTERM")?;
+    let mut sigint = register(SignalKind::interrupt(), "SIGINT")?;
+    let mut sighup = register(SignalKind::hangup(), "SIGHUP")?;
 
     let config = Config::load()?;
 
@@ -567,9 +642,19 @@ async fn cmd_daemon(dry_run: bool) -> Result<()> {
                 }
             }
 
-            // Graceful shutdown on SIGTERM
+            // Graceful shutdown
             _ = sigterm.recv() => {
                 info!("Received SIGTERM, shutting down gracefully");
+                remove_pid_file();
+                return Ok(());
+            }
+            _ = sigint.recv() => {
+                info!("Received SIGINT, shutting down gracefully");
+                remove_pid_file();
+                return Ok(());
+            }
+            _ = sighup.recv() => {
+                info!("Received SIGHUP, shutting down gracefully");
                 remove_pid_file();
                 return Ok(());
             }
