@@ -187,7 +187,9 @@ fn read_pid(state: &mut DashboardState) {
 }
 
 fn is_process_alive(pid: i32) -> bool {
-    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+    // Same check as the daemon: the PID must exist *and* be a kunai process,
+    // so a stale PID file reused by another process doesn't show "running".
+    crate::is_process_alive(nix::unistd::Pid::from_raw(pid))
 }
 
 fn draw_dashboard(frame: &mut Frame, state: &DashboardState) {

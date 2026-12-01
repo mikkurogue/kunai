@@ -23,6 +23,18 @@ use clap::{
 };
 use config::Config;
 use evdev::Device;
+use nix::{
+    errno::Errno,
+    fcntl::{
+        Flock,
+        FlockArg,
+    },
+    sys::inotify::{
+        AddWatchFlags,
+        InitFlags,
+        Inotify,
+    },
+};
 use rusb::{
     Context,
     HotplugBuilder,
@@ -136,35 +148,49 @@ fn main() -> Result<()> {
 
                     write_to_devnull()?;
                     // Reinitialize tracing to a log file (stderr is gone)
-                    init_file_tracing()?;
+                    init_file_tracing(false)?;
 
                     info!("Daemon forked to background (PID {})", std::process::id());
 
                     let runtime = tokio::runtime::Runtime::new()?;
-                    runtime.block_on(cmd_daemon(dry_run))
+                    let result = runtime.block_on(cmd_daemon(dry_run));
+                    // Don't wait on the blocking hotplug bridge task (it never ends)
+                    runtime.shutdown_background();
+                    result
                 }
                 Err(e) => {
                     anyhow::bail!("Failed to fork: {}", e);
                 }
             }
         }
+        Commands::Daemon { dry_run, .. } => {
+            // Foreground daemon (e.g. niri spawn-at-startup). stderr is often
+            // discarded by the launcher, so also log to daemon.log; otherwise
+            // startup failures leave no trace anywhere.
+            if let Err(e) = init_file_tracing(true) {
+                init_stderr_tracing();
+                warn!("Could not open daemon.log, logging to stderr only: {}", e);
+            }
+
+            let runtime = tokio::runtime::Runtime::new()?;
+            let result = runtime.block_on(cmd_daemon(dry_run));
+            // The USB hotplug bridge runs in spawn_blocking and never returns;
+            // a plain runtime drop would wait on it forever, leaving a hung
+            // process behind after an error.
+            runtime.shutdown_background();
+            if let Err(e) = &result {
+                error!("Daemon exited with error: {:#}", e);
+            }
+            result
+        }
         _ => {
             // All other commands: foreground with stderr tracing
-            tracing_subscriber::fmt()
-                .with_env_filter(
-                    tracing_subscriber::EnvFilter::from_default_env()
-                        .add_directive(Level::INFO.into()),
-                )
-                .init();
+            init_stderr_tracing();
 
             match cli.command {
                 Commands::List => ui::list::run(),
                 Commands::Setup { dry_run } => ui::wizard::run(dry_run),
-                Commands::Daemon { dry_run, .. } => {
-                    // Foreground daemon (e.g. niri spawn-at-startup)
-                    let runtime = tokio::runtime::Runtime::new()?;
-                    runtime.block_on(cmd_daemon(dry_run))
-                }
+                Commands::Daemon { .. } => unreachable!("Daemon command already handled"),
                 Commands::Test => {
                     let runtime = tokio::runtime::Runtime::new()?;
                     runtime.block_on(cmd_test())
@@ -175,29 +201,40 @@ fn main() -> Result<()> {
     }
 }
 
-/// Initialize tracing to write to a log file (used after daemonizing when
-/// stderr is redirected to /dev/null).
-fn init_file_tracing() -> Result<()> {
-    let log_path = dirs::config_dir()
+fn init_stderr_tracing() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::from_default_env().add_directive(Level::INFO.into()),
+        )
+        .init();
+}
+
+/// Initialize tracing to write to daemon.log, optionally mirrored to stderr.
+/// Used by the forked daemon (stderr is /dev/null, so `also_stderr = false`)
+/// and by the foreground daemon (`also_stderr = true`).
+fn init_file_tracing(also_stderr: bool) -> Result<()> {
+    use tracing_subscriber::prelude::*;
+
+    let log_dir = dirs::config_dir()
         .ok_or_else(|| anyhow::anyhow!("Could not find config directory"))?
-        .join("kunai")
-        .join("daemon.log");
+        .join("kunai");
+    std::fs::create_dir_all(&log_dir)?;
 
     let log_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&log_path)?;
+        .open(log_dir.join("daemon.log"))?;
 
-    // Re-initialize tracing with the file writer.
-    // The previous subscriber (from the parent process) was inherited across
-    // fork but its stderr is now /dev/null. We replace it with a file-based one.
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env().add_directive(Level::INFO.into()),
-        )
+    let file_layer = tracing_subscriber::fmt::layer()
         .with_writer(std::sync::Mutex::new(log_file))
-        .with_ansi(false)
-        .finish();
+        .with_ansi(false);
+    let stderr_layer =
+        also_stderr.then(|| tracing_subscriber::fmt::layer().with_writer(std::io::stderr));
+
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::from_default_env().add_directive(Level::INFO.into()))
+        .with(file_layer)
+        .with(stderr_layer);
 
     subscriber::set_global_default(subscriber)
         .map_err(|e| anyhow::anyhow!("Failed to set tracing subscriber: {}", e))?;
@@ -241,11 +278,49 @@ fn pid_file_path() -> Result<PathBuf> {
         .join("daemon.pid"))
 }
 
-fn write_pid_file() -> Result<()> {
+/// Take an exclusive `flock` on the PID file and write our PID into it.
+///
+/// The returned guard must be kept alive for the daemon's whole lifetime. The
+/// kernel releases the lock when the process exits for any reason (including
+/// SIGKILL or a session teardown), so a PID file left behind by a dead daemon
+/// can never block a new one — even if its PID has since been reused by an
+/// unrelated process.
+fn acquire_pid_lock() -> Result<Flock<std::fs::File>> {
+    use std::io::Write;
+
     let path = pid_file_path()?;
-    std::fs::write(&path, std::process::id().to_string())?;
-    debug!("Wrote PID file: {}", path.display());
-    Ok(())
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false) // don't clobber the running daemon's PID if locking fails
+        .open(&path)?;
+
+    let mut lock = match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+        Ok(lock) => lock,
+        Err((_, Errno::EWOULDBLOCK)) => {
+            let pid = read_pid_file()
+                .ok()
+                .flatten()
+                .map_or_else(|| "unknown".to_string(), |p| p.to_string());
+            anyhow::bail!(
+                "Daemon already running (PID {}). Use --restart to replace it.",
+                pid
+            );
+        }
+        Err((_, e)) => anyhow::bail!("Failed to lock PID file {}: {}", path.display(), e),
+    };
+
+    lock.set_len(0)?;
+    write!(&mut *lock, "{}", std::process::id())?;
+    lock.flush()?;
+    debug!("Locked PID file: {}", path.display());
+
+    Ok(lock)
 }
 
 fn read_pid_file() -> Result<Option<nix::unistd::Pid>> {
@@ -272,9 +347,22 @@ fn remove_pid_file() {
     }
 }
 
-fn is_process_alive(pid: nix::unistd::Pid) -> bool {
+/// Whether `pid` is a live kunai process (other than ourselves).
+///
+/// Checking only that the PID exists is not enough: after a reboot a stale PID
+/// file often points at an unrelated process that happened to get the same
+/// PID, and we must neither treat it as the daemon nor send it signals.
+pub(crate) fn is_process_alive(pid: nix::unistd::Pid) -> bool {
+    if pid.as_raw() <= 0 || pid == nix::unistd::getpid() {
+        return false;
+    }
     // Signal 0 doesn't send a signal but checks if the process exists
-    nix::sys::signal::kill(pid, None).is_ok()
+    if nix::sys::signal::kill(pid, None).is_err() {
+        return false;
+    }
+    std::fs::read_to_string(format!("/proc/{}/comm", pid))
+        .map(|comm| comm.trim() == env!("CARGO_PKG_NAME"))
+        .unwrap_or(false)
 }
 
 /// Kill a running daemon, waiting for it to exit. Returns Ok(true) if a daemon
@@ -344,9 +432,44 @@ fn run_hotplug_monitor(
     }
 }
 
+/// Watch /dev/input/ for new event devices (covers Bluetooth and other
+/// non-USB keyboards that rusb cannot observe).
+fn run_inotify_monitor(signal_tx: std::sync::mpsc::Sender<()>) -> Result<()> {
+    let inotify = Inotify::init(InitFlags::IN_CLOEXEC)?;
+    inotify.add_watch("/dev/input", AddWatchFlags::IN_CREATE)?;
+
+    info!("inotify monitor started on /dev/input/");
+
+    loop {
+        // read_events() blocks until at least one event is available
+        let events = match inotify.read_events() {
+            Ok(evs) => evs,
+            Err(e) => {
+                error!("inotify read error: {}", e);
+                return Err(e.into());
+            }
+        };
+
+        for event in events {
+            // Only care about new event* nodes
+            let is_event_device = event
+                .name
+                .as_ref()
+                .map(|n| n.to_string_lossy().starts_with("event"))
+                .unwrap_or(false);
+
+            if is_event_device && signal_tx.send(()).is_err() {
+                // Receiver dropped, daemon is shutting down
+                return Ok(());
+            }
+        }
+    }
+}
+
 async fn manage_keyboard_monitors(
     state: &mut DaemonState,
     event_tx: mpsc::UnboundedSender<(String, u32)>,
+    hotplug_tx: mpsc::UnboundedSender<()>,
 ) -> Result<()> {
     info!("Re-enumerating keyboards...");
 
@@ -354,6 +477,22 @@ async fn manage_keyboard_monitors(
         error!("Failed to enumerate keyboards: {}", e);
         e
     })?;
+
+    // Remove tasks that finished on their own (e.g. Bluetooth disconnect).
+    // Clearing them from monitored_keyboards allows re-registration below
+    // when the device comes back.
+    let dead: Vec<String> = state
+        .monitored_keyboards
+        .iter()
+        .filter(|(_, m)| m.task_handle.is_finished())
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    for device_id in dead {
+        if let Some(monitor) = state.monitored_keyboards.remove(&device_id) {
+            info!("Cleared finished monitor: {} ({})", monitor.name, device_id);
+        }
+    }
 
     let mut current_device_ids: HashSet<String> = HashSet::new();
 
@@ -372,13 +511,14 @@ async fn manage_keyboard_monitors(
             let device = Device::open(&kb.device_path)?;
             let stream = device.into_event_stream()?;
             let tx = event_tx.clone();
+            let htx = hotplug_tx.clone();
             let device_id_clone = device_id.clone();
             let name_clone = name.clone();
 
             let handle = tokio::spawn(async move {
                 info!("Started monitoring: {} → layout {}", name_clone, layout_idx);
 
-                monitor_keyboard(device_id_clone.clone(), layout_idx, stream, tx).await;
+                monitor_keyboard(device_id_clone.clone(), layout_idx, stream, tx, htx).await;
 
                 info!("Stopped monitoring: {} ({})", name_clone, device_id_clone);
             });
@@ -419,28 +559,20 @@ async fn manage_keyboard_monitors(
 }
 
 async fn cmd_daemon(dry_run: bool) -> Result<()> {
-    // Check for an already-running instance
-    if let Ok(Some(pid)) = read_pid_file() {
-        if is_process_alive(pid) {
-            anyhow::bail!(
-                "Daemon already running (PID {}). Use --restart to replace it.",
-                pid
-            );
-        } else {
-            info!(
-                "Stale PID file found (process {} not running), cleaning up",
-                pid
-            );
-            remove_pid_file();
-        }
-    }
+    // Single-instance guard: held until cmd_daemon returns (or the process dies).
+    let _pid_lock = acquire_pid_lock()?;
 
-    // Write our PID file
-    write_pid_file()?;
-
-    // Set up SIGTERM handler for graceful shutdown
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|e| anyhow::anyhow!("Failed to register SIGTERM handler: {}", e))?;
+    // Set up signal handlers for graceful shutdown
+    use tokio::signal::unix::{
+        SignalKind,
+        signal,
+    };
+    let register = |kind: SignalKind, name: &str| {
+        signal(kind).map_err(|e| anyhow::anyhow!("Failed to register {} handler: {}", name, e))
+    };
+    let mut sigterm = register(SignalKind::terminate(), "SIGTERM")?;
+    let mut sigint = register(SignalKind::interrupt(), "SIGINT")?;
+    let mut sighup = register(SignalKind::hangup(), "SIGHUP")?;
 
     let config = Config::load()?;
 
@@ -491,9 +623,10 @@ async fn cmd_daemon(dry_run: bool) -> Result<()> {
 
         // Bridge task: forwards sync channel to async channel
         // This runs as a dedicated task, not inside the select! loop
+        let usb_hotplug_tx = hotplug_async_tx.clone();
         tokio::task::spawn_blocking(move || {
             while let Ok(()) = hotplug_sync_rx.recv() {
-                if hotplug_async_tx.send(()).is_err() {
+                if usb_hotplug_tx.send(()).is_err() {
                     // Receiver dropped, daemon is shutting down
                     break;
                 }
@@ -501,6 +634,27 @@ async fn cmd_daemon(dry_run: bool) -> Result<()> {
         });
     } else {
         warn!("USB hotplug not supported on this system");
+    }
+
+    // Start inotify monitor on /dev/input/ to detect Bluetooth and other
+    // non-USB keyboard reconnects that rusb cannot observe.
+    {
+        let (inotify_sync_tx, inotify_sync_rx) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            if let Err(e) = run_inotify_monitor(inotify_sync_tx) {
+                error!("inotify monitor failed: {}", e);
+            }
+        });
+
+        let inotify_hotplug_tx = hotplug_async_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            while let Ok(()) = inotify_sync_rx.recv() {
+                if inotify_hotplug_tx.send(()).is_err() {
+                    break;
+                }
+            }
+        });
     }
 
     // Initialize daemon state
@@ -511,7 +665,7 @@ async fn cmd_daemon(dry_run: bool) -> Result<()> {
 
     // Initial device enumeration
     info!("Performing initial keyboard enumeration");
-    manage_keyboard_monitors(&mut state, event_tx.clone()).await?;
+    manage_keyboard_monitors(&mut state, event_tx.clone(), hotplug_async_tx.clone()).await?;
 
     if state.monitored_keyboards.is_empty() {
         anyhow::bail!("No configured keyboards found");
@@ -550,14 +704,17 @@ async fn cmd_daemon(dry_run: bool) -> Result<()> {
                 }
             }
 
-            // USB device change detected (from async bridge)
+            // USB/inotify device change detected, or monitor task ended
             Some(()) = hotplug_async_rx.recv() => {
-                info!("USB device change detected, waiting for device initialization...");
+                info!("Device change detected, waiting for device initialization...");
                 // Give kernel/udev time to fully initialize the input device
                 // Without this delay, the evdev EventStream may not receive events
                 // from a newly plugged device
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                if let Err(e) = manage_keyboard_monitors(&mut state, event_tx.clone()).await {
+                if let Err(e) =
+                    manage_keyboard_monitors(&mut state, event_tx.clone(), hotplug_async_tx.clone())
+                        .await
+                {
                     error!("Failed to re-enumerate devices: {}", e);
                     if let Err(dump_err) = write_error_dump(&e) {
                         error!("Failed to write error dump: {}", dump_err);
@@ -567,9 +724,19 @@ async fn cmd_daemon(dry_run: bool) -> Result<()> {
                 }
             }
 
-            // Graceful shutdown on SIGTERM
+            // Graceful shutdown
             _ = sigterm.recv() => {
                 info!("Received SIGTERM, shutting down gracefully");
+                remove_pid_file();
+                return Ok(());
+            }
+            _ = sigint.recv() => {
+                info!("Received SIGINT, shutting down gracefully");
+                remove_pid_file();
+                return Ok(());
+            }
+            _ = sighup.recv() => {
+                info!("Received SIGHUP, shutting down gracefully");
                 remove_pid_file();
                 return Ok(());
             }
@@ -582,6 +749,7 @@ async fn monitor_keyboard(
     target_layout: u32,
     mut stream: evdev::EventStream,
     tx: mpsc::UnboundedSender<(String, u32)>,
+    hotplug_tx: mpsc::UnboundedSender<()>,
 ) {
     loop {
         match stream.next_event().await {
@@ -598,6 +766,10 @@ async fn monitor_keyboard(
             }
         }
     }
+
+    // Signal the main loop to re-enumerate devices. This covers Bluetooth
+    // disconnects that rusb does not observe.
+    let _ = hotplug_tx.send(());
 }
 
 async fn cmd_test() -> Result<()> {
